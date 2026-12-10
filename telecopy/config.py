@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import hashlib
+import ipaddress
 import logging
 import math
 import os
+import string
 from pathlib import Path
+from urllib.parse import unquote, urlparse
 
 log = logging.getLogger("telecopy")
 
@@ -45,10 +48,11 @@ VALID_PROXY_TYPES = frozenset({
     "proxyTypeSocks5",
 })
 
-COPY_MAP_PATH = "data/copy_map.json"
+DB_PATH = "data/telecopy.db"
+COPY_MAP_PATH = "data/copy_map.json"  # legacy JSON path migrated automatically to SQLite
 SESSION_CFG_PATH = "data/last_session_config.json"
 DEFAULT_FILES_DIR = "data/tdlib_files"
-SAVE_EVERY = 50                   # flush copy-map to disk after every N new copies
+SAVE_EVERY = 50                   # flush pending copy records after every N new copies
 MAX_COPY_ATTEMPTS = 5             # max forwarding attempts for transient errors
 MAX_CONSECUTIVE_FAILURES = 3      # abort copy run after N consecutive failed batches
 FLOOD_WAIT_BUFFER = 1             # extra seconds added to server retry_after
@@ -58,6 +62,7 @@ MAX_ADAPTIVE_DELAY = 15.0         # upper bound for adaptive pacing after FloodW
 DEFAULT_BATCH_SIZE = 10           # non-album messages per forwardMessages call
 MAX_FORWARD_BATCH = 100           # TDLib forwardMessages hard limit
 TDLIB_TIMEOUT = 30.0              # seconds to wait for a single TDLib RPC response
+DEFAULT_ALBUM_WAIT_SECONDS = 1.5  # live-mode buffer window for media albums
 
 
 def secure_file(path: str | Path) -> None:
@@ -128,6 +133,24 @@ def env_float(name: str, default: float, minimum: float = 0.0) -> float:
     return val
 
 
+def parse_media_album_id(value: object) -> int:
+    """Parse TDLib media_album_id (JSON int64, often a string).
+
+    Returns 0 when the message is not part of an album.
+    """
+    if value is None or value == 0 or value == "0":
+        return 0
+    if type(value) is int:
+        return value if value > 0 else 0
+    if type(value) is str:
+        try:
+            parsed = int(value)
+        except ValueError:
+            return 0
+        return parsed if parsed > 0 else 0
+    return 0
+
+
 def pair_key(src: str | int | None, dst: str | int | None) -> str | None:
     """Return a canonical 'src:dst' key if both chat IDs are valid integers."""
     if src is None or dst is None:
@@ -158,13 +181,101 @@ def credential_fingerprint(api_id: str, api_hash: str, phone: str) -> str:
     ).hexdigest()
 
 
+def _validate_proxy_hostname(hostname: str) -> str:
+    """Validate and normalize an IP literal or IDNA hostname."""
+    index = 0
+    while index < len(hostname):
+        if hostname[index] != "%":
+            index += 1
+            continue
+        escape = hostname[index + 1:index + 3]
+        if len(escape) != 2 or any(ch not in string.hexdigits for ch in escape):
+            raise ValueError("invalid percent encoding in proxy host")
+        index += 3
+
+    decoded = unquote(hostname)
+    if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in decoded):
+        raise ValueError("invalid control or whitespace character in proxy host")
+
+    try:
+        ipaddress.ip_address(decoded)
+        return decoded
+    except ValueError:
+        pass
+
+    try:
+        ascii_host = decoded.encode("idna").decode("ascii")
+    except UnicodeError as exc:
+        raise ValueError("invalid IDNA proxy host") from exc
+
+    if not ascii_host or len(ascii_host) > 253 or ascii_host.startswith(".") or ascii_host.endswith("."):
+        raise ValueError("invalid proxy hostname length/dots")
+
+    allowed = set(string.ascii_letters + string.digits + "-")
+    for label in ascii_host.split("."):
+        if not label or len(label) > 63 or label.startswith("-") or label.endswith("-"):
+            raise ValueError("invalid proxy hostname label")
+        if any(ch not in allowed for ch in label):
+            raise ValueError("invalid character in proxy hostname")
+
+    return ascii_host.lower()
+
+
+def _parse_proxy_url(proxy_url: str) -> tuple[str, int, dict[str, object]]:
+    """Parse socks5:// or http:// proxy URL into TDLib proxy settings."""
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in proxy_url):
+        raise ValueError("control characters in PROXY_URL")
+    parsed = urlparse(proxy_url)
+    scheme = parsed.scheme.casefold()
+    if scheme == "socks5":
+        tdlib_type = "proxyTypeSocks5"
+    elif scheme in ("http", "https"):
+        tdlib_type = "proxyTypeHttp"
+    else:
+        raise ValueError(f"unsupported PROXY_URL scheme {parsed.scheme!r} (expected socks5 or http)")
+
+    if parsed.path or parsed.query or parsed.fragment:
+        raise ValueError("PROXY_URL must not contain path, query, or fragment")
+
+    hostname = parsed.hostname
+    port = parsed.port
+    if not hostname or port is None or not (1 <= port <= 65535):
+        raise ValueError("PROXY_URL must include valid host and port (1-65535)")
+
+    clean_host = _validate_proxy_hostname(hostname)
+    type_dict: dict[str, object] = {"@type": tdlib_type}
+    username = unquote(parsed.username) if parsed.username is not None else ""
+    password = unquote(parsed.password) if parsed.password is not None else ""
+    if username:
+        type_dict["username"] = username
+    if password:
+        type_dict["password"] = password
+    if tdlib_type == "proxyTypeHttp":
+        type_dict["http_only"] = False
+    return clean_host, port, type_dict
+
+
 def build_proxy_params() -> tuple[str, int, dict[str, object] | None]:
-    """Validate proxy environment variables and build TDLib proxy arguments."""
+    """Validate proxy environment variables (PROXY_URL or PROXY_TYPE/SERVER/PORT)."""
+    proxy_url = (os.getenv("PROXY_URL") or "").strip()
+    if proxy_url:
+        try:
+            return _parse_proxy_url(proxy_url)
+        except ValueError as exc:
+            log.warning("Invalid PROXY_URL (%s) — proxy disabled.", exc)
+            return "", 0, None
+
     proxy_server = (os.getenv("PROXY_SERVER") or "").strip()
     proxy_type = (os.getenv("PROXY_TYPE") or "").strip()
     proxy_port_raw = (os.getenv("PROXY_PORT") or "").strip()
 
     if not proxy_server:
+        return "", 0, None
+
+    try:
+        proxy_server = _validate_proxy_hostname(proxy_server)
+    except ValueError as exc:
+        log.warning("PROXY_SERVER %r is invalid (%s) — proxy disabled.", proxy_server, exc)
         return "", 0, None
 
     if proxy_type not in VALID_PROXY_TYPES:

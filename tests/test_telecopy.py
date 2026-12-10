@@ -17,6 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import telecopy.copier as copier_mod  # noqa: E402
 from main import (  # noqa: E402
     COPY_MAP_PATH,
+    DB_PATH,
     SESSION_CFG_PATH,
     FatalCopyError,
     TeleCopy,
@@ -27,6 +28,7 @@ from main import (  # noqa: E402
     _is_permanent_item_error,
     _pair_key,
     _parse_flood_wait,
+    parse_media_album_id,
 )
 
 
@@ -129,7 +131,7 @@ def isolated_tc(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> TeleCopy:
         "PHONE", "API_ID", "API_HASH", "DB_PASSWORD",
         "SOURCE", "DESTINATION", "FILES_DIRECTORY",
         "SEND_COPY", "BATCH_SIZE", "COPY_DELAY", "MAX_FLOOD_WAIT",
-        "PROXY_TYPE", "PROXY_SERVER", "PROXY_PORT",
+        "PROXY_URL", "PROXY_TYPE", "PROXY_SERVER", "PROXY_PORT",
         "PROXY_SECRET", "PROXY_USERNAME", "PROXY_PASSWORD",
     ):
         monkeypatch.delenv(var, raising=False)
@@ -272,6 +274,33 @@ def test_build_proxy_params_validation(isolated_tc: TeleCopy, monkeypatch: pytes
         {"@type": "proxyTypeMtproto", "secret": "dd00001111"},
     )
 
+    # PROXY_URL takes precedence when set and supports socks5:// and http://
+    monkeypatch.setenv("PROXY_URL", "socks5://alice:s%40cret@proxy.example.com:9050")
+    assert isolated_tc._build_proxy_params() == (
+        "proxy.example.com",
+        9050,
+        {"@type": "proxyTypeSocks5", "username": "alice", "password": "s@cret"},
+    )
+
+    monkeypatch.setenv("PROXY_URL", "http://proxy.example.com:8080")
+    assert isolated_tc._build_proxy_params() == (
+        "proxy.example.com",
+        8080,
+        {"@type": "proxyTypeHttp", "http_only": False},
+    )
+
+    monkeypatch.setenv("PROXY_URL", "ftp://bad.example.com:21")
+    assert isolated_tc._build_proxy_params() == ("", 0, None)
+
+
+def test_parse_media_album_id_handles_tdlib_formats():
+    assert parse_media_album_id(None) == 0
+    assert parse_media_album_id(0) == 0
+    assert parse_media_album_id("0") == 0
+    assert parse_media_album_id("bad") == 0
+    assert parse_media_album_id("9876543210123") == 9876543210123
+    assert parse_media_album_id(42) == 42
+
 
 def test_require_client_raises_when_disconnected(isolated_tc: TeleCopy):
     with pytest.raises(FatalCopyError, match="not connected"):
@@ -361,7 +390,9 @@ def test_set_chats_validates_and_isolates_pair_history(
     assert isolated_tc.copied == {101: 201}
 
 
-def test_legacy_v1_copy_map_migration(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+def test_legacy_v1_and_v2_copy_map_migration_to_sqlite(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
     monkeypatch.chdir(tmp_path)
     data_dir = tmp_path / "data"
     data_dir.mkdir(parents=True, exist_ok=True)
@@ -371,12 +402,29 @@ def test_legacy_v1_copy_map_migration(tmp_path: Path, monkeypatch: pytest.Monkey
 
     tc = TeleCopy()
     assert tc.copied == {5: 50, 6: 60}
+    assert Path(DB_PATH).exists()
+    assert (data_dir / "copy_map.json.bak").exists()
+    assert not Path(COPY_MAP_PATH).exists()
+
     tc._record_copy(7, 70)
     tc.save_copy_map()
 
-    saved = json.loads((data_dir / "copy_map.json").read_text(encoding="utf-8"))
-    assert saved["version"] == 2
-    assert saved["pairs"]["10:20"] == {"5": 50, "6": 60, "7": 70}
+    # Re-loading in a fresh TeleCopy instance reads persisted SQLite records
+    tc2 = TeleCopy()
+    assert tc2.copied == {5: 50, 6: 60, 7: 70}
+    assert tc2.store.stats() == (3, 1)
+
+    # Test v2 multi-pair migration as well
+    tc2.store.clear_all(remove_file=True)
+    (data_dir / "copy_map.json").write_text(
+        json.dumps({"version": 2, "pairs": {"10:20": {"1": 11}, "30:40": {"2": 22}}}),
+        encoding="utf-8",
+    )
+    tc3 = TeleCopy()
+    assert tc3.copied == {1: 11}
+    assert tc3.store.stats() == (1, 2)
+    tc3.store.switch_pair(30, 40)
+    assert tc3.copied == {2: 22}
 
 
 # ── Forwarding, FloodWait, albums, and copy modes ─────────────────────────────
@@ -535,7 +583,7 @@ def test_full_copy_stops_cleanly_when_max_flood_wait_exceeded(
 
     assert forwarded_attempts == [1, 2]
     assert isolated_tc.copied == {1: 101}
-    assert Path(COPY_MAP_PATH).exists()
+    assert Path(DB_PATH).exists()
 
 
 def test_full_copy_aborts_on_fatal_destination_error(
@@ -653,7 +701,7 @@ def test_full_copy_preserves_albums_and_filters_excluded_types(
 
     assert forwarded_batches == [[2, 3], [4]]
     assert isolated_tc.copied == {2: 20, 3: 30, 4: 40}
-    assert Path(COPY_MAP_PATH).exists()
+    assert Path(DB_PATH).exists()
 
 
 def test_date_copy_rejects_inverted_range(
@@ -858,19 +906,69 @@ def test_start_live_monitoring_registers_handler_and_flushes_on_stop(
 
     assert isolated_tc.copied == {55: 1055}
     assert fake.handlers["updateNewMessage"] == []
-    assert Path(COPY_MAP_PATH).exists()
+    assert Path(DB_PATH).exists()
+
+
+def test_start_live_monitoring_buffers_and_groups_albums(
+    isolated_tc: TeleCopy, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setenv("SOURCE", "10")
+    monkeypatch.setenv("DESTINATION", "20")
+    isolated_tc._load_config()
+
+    fake = FakeTelegram()
+    fake.chats = {10: {"id": 10, "title": "Src"}, 20: {"id": 20, "title": "Dst"}}
+    forwarded_batches: list[list[int]] = []
+
+    def forward_handler(_m, params, _b):
+        ids = params["message_ids"]
+        forwarded_batches.append(ids)
+        return FakeAsyncResult(update={"@type": "messages", "messages": [{"id": mid + 1000} for mid in ids]})
+
+    fake.forward_handler = forward_handler
+    isolated_tc.tg = fake
+
+    def trigger_album_then_stop(_secs):
+        handler = fake.handlers["updateNewMessage"][0]
+        # Out-of-order album arrival + unrelated chat album that must be ignored
+        handler({
+            "@type": "updateNewMessage",
+            "message": {"id": 102, "chat_id": 10, "media_album_id": "8888", "content": {"@type": "messagePhoto"}},
+        })
+        handler({
+            "@type": "updateNewMessage",
+            "message": {"id": 999, "chat_id": 77, "media_album_id": "8888", "content": {"@type": "messagePhoto"}},
+        })
+        handler({
+            "@type": "updateNewMessage",
+            "message": {"id": 101, "chat_id": 10, "media_album_id": "8888", "content": {"@type": "messagePhoto"}},
+        })
+        # Wait slightly past album_wait_seconds or let finally flush_all_albums handle it
+        raise KeyboardInterrupt()
+
+    monkeypatch.setattr(copier_mod.time, "sleep", trigger_album_then_stop)
+
+    isolated_tc.start_live_monitoring(album_wait_seconds=5.0)
+
+    # Flushed cleanly on stop as a single sorted album batch
+    assert forwarded_batches == [[101, 102]]
+    assert isolated_tc.copied == {101: 1101, 102: 1102}
 
 
 def test_advanced_menu_reset_session_does_not_recreate_copy_map_on_exit(
     isolated_tc: TeleCopy, monkeypatch: pytest.MonkeyPatch
 ):
+    monkeypatch.setenv("SOURCE", "10")
+    monkeypatch.setenv("DESTINATION", "20")
+    isolated_tc._load_config()
+
     fake = FakeTelegram()
     isolated_tc.tg = fake
     isolated_tc.session_active = True
     isolated_tc._record_copy(1, 2)
     isolated_tc.save_copy_map()
     _atomic_write_json(SESSION_CFG_PATH, {"fingerprint": "abc"})
-    assert Path(COPY_MAP_PATH).exists()
+    assert Path(DB_PATH).exists()
 
     monkeypatch.setattr("builtins.input", lambda _p="": "2")
     isolated_tc.advanced_menu()
@@ -882,4 +980,4 @@ def test_advanced_menu_reset_session_does_not_recreate_copy_map_on_exit(
 
     with pytest.raises(SystemExit):
         isolated_tc.clean_exit()
-    assert not Path(COPY_MAP_PATH).exists()
+    assert not Path(DB_PATH).exists()

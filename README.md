@@ -25,8 +25,8 @@
 - 🔄 **Live Forwarding** of new messages as they arrive
 - 🖥️ **Interactive Status Dashboard** showing connection state, active chat pair, copy counts, and rate-control settings
 - 🔢 **Numbered Chat Picker** displaying main & archived chats with type labels (`Channel`, `Supergroup`, `Group`, `Private`) — select by `#number` or raw chat ID
-- 📁 Supports all media types, polls, and grouped media albums (`media_album_id`)
-- 💾 Atomic per-pair copy-history tracking (`data/copy_map.json`) to avoid duplicates and allow safe resuming
+- 📁 Supports all media types, polls, and grouped media albums (`media_album_id`) in **both** historical copy and live monitoring
+- 💾 WAL-mode SQLite persistence (`data/telecopy.db`) per `(source, destination)` chat pair with automatic migration from legacy `data/copy_map.json`
 - 🧼 Resets session cleanly when API credentials change and restricts secret file permissions (`0600` on POSIX)
 - 📝 Structured logging to console and rotating `telecopy.log` (5 MB × 3 backups)
 - 🔁 **Resilient Rate-Limit Handling**: honors full server-requested `FloodWait` durations (whether 30s or 300s+), flushes progress before pausing, shares cooldown state, batches non-album forwards (`BATCH_SIZE`), applies adaptive pacing (`COPY_DELAY`), and aborts cleanly on fatal chat errors instead of spamming logs
@@ -128,6 +128,7 @@ python main.py
 | `BATCH_SIZE` | ❌ | Non-album messages forwarded per call (`1-100`, default: `10`) |
 | `COPY_DELAY` | ❌ | Base delay in seconds between forwarded batches (default: `1.0`) |
 | `MAX_FLOOD_WAIT` | ❌ | Optional max FloodWait seconds before saving & stopping (`0` = always wait full server duration, default: `0`) |
+| `PROXY_URL` | ❌ | Single proxy URL (`socks5://user:pass@host:port` or `http://user:pass@host:port`) |
 | `PROXY_TYPE` | ❌ | `proxyTypeMtproto`, `proxyTypeHttp`, or `proxyTypeSocks5` |
 | `PROXY_SERVER` | ❌ | Proxy hostname |
 | `PROXY_PORT` | ❌ | Proxy port (`1-65535`) |
@@ -149,7 +150,7 @@ TeleCopy/
 │   ├── copier.py            # TeleCopy workflows (connect, chat picker, copy, live monitor)
 │   ├── exceptions.py        # Domain error types for rate limits & fatal/item failures
 │   ├── rate_limiter.py      # Shared cooldowns, FloodWait handling, adaptive pacing & retries
-│   ├── storage.py           # Atomic JSON writes & per-pair copy-map persistence
+│   ├── storage.py           # SQLite WAL copy-record store, legacy migration & atomic JSON
 │   └── ui.py                # Terminal banner, status dashboard & formatting helpers
 ├── tests/
 │   └── test_telecopy.py     # Unit & contract test suite

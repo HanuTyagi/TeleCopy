@@ -23,6 +23,8 @@ from tqdm.contrib.logging import logging_redirect_tqdm
 
 from telecopy.config import (
     COPY_MAP_PATH,
+    DB_PATH,
+    DEFAULT_ALBUM_WAIT_SECONDS,
     DEFAULT_BATCH_SIZE,
     DEFAULT_COPY_DELAY,
     DEFAULT_FILES_DIR,
@@ -36,6 +38,7 @@ from telecopy.config import (
     env_bool,
     env_int,
     mask_secret,
+    parse_media_album_id,
     secure_file,
 )
 from telecopy.exceptions import (
@@ -64,7 +67,7 @@ class TeleCopy:
         self.monitoring = False
         self._stop_event = threading.Event()
         self.config_path = find_dotenv(usecwd=True) or ".env"
-        self.store = CopyMapStore(COPY_MAP_PATH)
+        self.store = CopyMapStore(DB_PATH, legacy_json_path=COPY_MAP_PATH)
         self.rate_limiter = TdlibRateLimiter(
             stop_event=self._stop_event,
             on_before_sleep=self.save_copy_map,
@@ -481,19 +484,37 @@ class TeleCopy:
                 log.error("Stopped reading history for chat %d: %s", chat_id, e)
                 return
 
-            batch = update.get("messages", [])
+            batch = update.get("messages")
+            if not isinstance(batch, list):
+                log.error("TDLib history response for chat %d has no message list.", chat_id)
+                return
             if not batch:
                 self._last_scan_complete = True
                 return
-            new_messages = [m for m in batch if m["id"] not in seen_ids]
+            new_messages = []
+            for m in batch:
+                if not isinstance(m, dict):
+                    continue
+                mid = m.get("id")
+                if type(mid) is not int or mid <= 0:
+                    continue
+                if mid not in seen_ids:
+                    new_messages.append(m)
             if not new_messages:
                 # Every message in this batch was already yielded — pagination stalled.
+                self._last_scan_complete = True
+                return
+            next_last = batch[-1].get("id")
+            if type(next_last) is not int or (last != 0 and next_last >= last):
+                for m in new_messages:
+                    seen_ids.add(m["id"])
+                    yield m
                 self._last_scan_complete = True
                 return
             for m in new_messages:
                 seen_ids.add(m["id"])
                 yield m
-            last = batch[-1]["id"]
+            last = next_last
 
     # ── Message forwarding ──────────────────────────────────────────────────
 
@@ -514,11 +535,12 @@ class TeleCopy:
             return {}
 
         tg = self._require_client()
+        sorted_ids = sorted(msg_ids)
         copied_results: dict[int, int] = {}
         send_copy = env_bool("SEND_COPY", default=True)
 
-        for start in range(0, len(msg_ids), MAX_FORWARD_BATCH):
-            chunk = msg_ids[start:start + MAX_FORWARD_BATCH]
+        for start in range(0, len(sorted_ids), MAX_FORWARD_BATCH):
+            chunk = sorted_ids[start:start + MAX_FORWARD_BATCH]
             data = {
                 "chat_id": dst,
                 "from_chat_id": src,
@@ -552,8 +574,8 @@ class TeleCopy:
             msgs = update.get("messages") or []
             for idx, src_mid in enumerate(chunk):
                 forwarded = msgs[idx] if idx < len(msgs) else None
-                if forwarded and "id" in forwarded:
-                    new_id = forwarded["id"]
+                new_id = forwarded.get("id") if isinstance(forwarded, dict) else None
+                if type(new_id) is int and new_id > 0:
                     copied_results[src_mid] = new_id
                     if on_copied is not None:
                         on_copied(src_mid, new_id)
@@ -776,8 +798,11 @@ class TeleCopy:
         else:
             log.warning("⚠️ Partial date-range copy finished (scan incomplete) — %d messages copied.", count)
 
-    def start_live_monitoring(self) -> None:
-        """Forward new messages from source to destination in real time."""
+    def start_live_monitoring(
+        self,
+        album_wait_seconds: float = DEFAULT_ALBUM_WAIT_SECONDS,
+    ) -> None:
+        """Forward new messages from source to destination in real time, grouping albums."""
         src, dst = self._validate_chats()
         if src is None or dst is None:
             return
@@ -786,35 +811,81 @@ class TeleCopy:
 
         tg = self._require_client()
         pending: set[int] = set()  # message IDs currently being forwarded
+        album_lock = threading.Lock()
+        album_buffers: dict[int, set[int]] = {}
+        album_timers: dict[int, threading.Timer] = {}
+
+        def _forward_live_batch(msg_ids: list[int]) -> None:
+            with self.store.lock:
+                to_send = sorted(
+                    mid for mid in msg_ids
+                    if mid not in self.store.copied and mid not in pending
+                )
+                if not to_send:
+                    return
+                pending.update(to_send)
+
+            def on_live_copied(orig_id: int, new_id: int) -> None:
+                self._record_copy(orig_id, new_id)
+                log.info("Live copied %d → %d", orig_id, new_id)
+
+            try:
+                self.copy_messages(src, dst, to_send, on_copied=on_live_copied)
+            except (RateLimitAbortError, FatalCopyError) as e:
+                log.error("Stopping live monitoring: %s", e)
+                self.monitoring = False
+            except TransientCopyError as e:
+                log.error("Failed live copy for message(s) %s: %s", to_send, e)
+            finally:
+                with self.store.lock:
+                    pending.difference_update(to_send)
+
+        def _flush_album(album_id: int) -> None:
+            with album_lock:
+                timer = album_timers.pop(album_id, None)
+                if timer is not None:
+                    timer.cancel()
+                ids = sorted(album_buffers.pop(album_id, ()))
+            if ids:
+                _forward_live_batch(ids)
+
+        def _flush_all_albums() -> None:
+            with album_lock:
+                for timer in album_timers.values():
+                    timer.cancel()
+                album_timers.clear()
+                snapshot = [sorted(ids) for ids in album_buffers.values() if ids]
+                album_buffers.clear()
+            for ids in snapshot:
+                _forward_live_batch(ids)
 
         def handle_update(update: dict[str, Any]) -> None:
             if update.get("@type") != "updateNewMessage":
                 return
             message = update.get("message")
-            if not message or message.get("chat_id") != src:
+            if not isinstance(message, dict) or message.get("chat_id") != src:
                 return
-            if message.get("content", {}).get("@type") in EXCLUDE_TYPES:
+            content = message.get("content")
+            if isinstance(content, dict) and content.get("@type") in EXCLUDE_TYPES:
                 return
             mid = message.get("id")
-            if mid is None:
+            if type(mid) is not int or mid <= 0:
                 return
-            with self.store.lock:
-                if mid in self.store.copied or mid in pending:
-                    return
-                pending.add(mid)
-            try:
-                new_id = self.copy_message(src, dst, mid)
-                if new_id is not None:
-                    self._record_copy(mid, new_id)
-                    log.info("Live copied %d → %d", mid, new_id)
-            except (RateLimitAbortError, FatalCopyError) as e:
-                log.error("Stopping live monitoring: %s", e)
-                self.monitoring = False
-            except TransientCopyError as e:
-                log.error("Failed live copy for message %d: %s", mid, e)
-            finally:
-                with self.store.lock:
-                    pending.discard(mid)
+
+            album_id = parse_media_album_id(message.get("media_album_id"))
+            if album_id == 0:
+                _forward_live_batch([mid])
+                return
+
+            with album_lock:
+                album_buffers.setdefault(album_id, set()).add(mid)
+                old_timer = album_timers.pop(album_id, None)
+                if old_timer is not None:
+                    old_timer.cancel()
+                timer = threading.Timer(album_wait_seconds, _flush_album, args=(album_id,))
+                timer.daemon = True
+                album_timers[album_id] = timer
+                timer.start()
 
         self.monitoring = True
         tg.add_update_handler("updateNewMessage", handle_update)
@@ -825,11 +896,12 @@ class TeleCopy:
         except KeyboardInterrupt:
             pass
         finally:
-            self.monitoring = False
             try:
                 tg.remove_update_handler("updateNewMessage", handle_update)
             except Exception:
                 pass
+            _flush_all_albums()
+            self.monitoring = False
             self.save_copy_map()
             log.info("Live monitoring stopped.")
 
@@ -916,9 +988,7 @@ class TeleCopy:
 
     def advanced_menu(self) -> None:
         """Manage copy history and local TDLib session data."""
-        with self.store.lock:
-            active_records = len(self.store.copied)
-            pair_count = len(self.store.all_pairs)
+        active_records, pair_count = self.store.stats()
         print("\nAdvanced Settings:")
         print(f"  Active history: {active_records} copied messages ({pair_count} stored chat pair(s))")
         print("  1. Clear copy history")
