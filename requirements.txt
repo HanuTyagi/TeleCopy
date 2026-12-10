@@ -1,4 +1,4 @@
 python-dotenv
-python-telegram
+python-telegram>=2.0.0
 setuptools
 tqdm

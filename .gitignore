@@ -4,6 +4,14 @@
 # Runtime state
 data/
 message/
+telecopy.log*
+
+# Testing / caches
+.pytest_cache/
+
+# Local AI agent skills
+.agent/
+.agents/
 
 # Python
 __pycache__/
